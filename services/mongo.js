@@ -20,6 +20,7 @@ const OrderSchema = new mongoose.Schema({
   orderId: { type: String, required: true, unique: true, index: true },
   merchantId: { type: String, required: true, index: true },
   amount: { type: Number, required: true },
+  baseAmount: { type: Number },
   customerName: { type: String, default: 'Customer' },
   customerEmail: { type: String, default: '' },
   note: { type: String, default: '' },
@@ -38,6 +39,18 @@ const OrderSchema = new mongoose.Schema({
     senderName: String,
     source: String,
     date: Date
+  },
+  // PhonePe PG attempt (optional)
+  pg: {
+    merchantOrderId: String,
+    phonepeOrderId: String,
+    redirectUrl: String,
+    state: String,
+    amountPaise: Number,
+    attempt: Number,
+    expireAtMs: Number,
+    checkedAt: Date,
+    duplicatePaid: Boolean
   },
   // Customer "I have paid" request, reviewed manually by the merchant
   claim: {

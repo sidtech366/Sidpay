@@ -129,6 +129,17 @@ a { color: var(--blue); }
 
 .qr-caption { margin-top: 10px; font-size: 14px; color: var(--muted); }
 
+/* ---------- Pay online (PhonePe PG) ---------- */
+
+.pg-block { margin-top: 20px; }
+.pg-sub { margin-top: 8px; font-size: 14px; color: var(--muted); text-align: center; }
+.pg-or {
+  margin-top: 18px;
+  display: flex; align-items: center; gap: 12px;
+  font-size: 13.5px; color: var(--muted);
+}
+.pg-or::before, .pg-or::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+
 /* ---------- Same-phone payment (save QR, scan from gallery) ---------- */
 
 .same-phone {

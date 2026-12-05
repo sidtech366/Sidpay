@@ -30,3 +30,16 @@ services:
         sync: false
       - key: ENABLE_SIMULATION
         value: "false"
+      # --- PhonePe Payment Gateway (optional; fill after PhonePe approves you) ---
+      - key: PHONEPE_ENV
+        value: sandbox       # change to production when going live
+      - key: PHONEPE_CLIENT_ID
+        sync: false
+      - key: PHONEPE_CLIENT_SECRET
+        sync: false
+      - key: PHONEPE_CLIENT_VERSION
+        value: "1"
+      - key: PHONEPE_WEBHOOK_USER
+        sync: false
+      - key: PHONEPE_WEBHOOK_PASS
+        sync: false

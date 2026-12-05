@@ -12,6 +12,7 @@ const watcherManager = require('./services/concurrencyWatcher');
 const crypto = require('crypto');
 const { parseBankSms, isTrustedSmsSender } = require('./services/smsParser');
 const { parsePhonePeNotification, isTrustedApp } = require('./services/notifyParser');
+const phonepePg = require('./services/phonepePg');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -336,6 +337,7 @@ app.post('/api/merchant/create-paywall-link', requireMerchant, async (req, res) 
   const order = store.createOrder({
     merchantId,
     amount: finalAmount,
+    baseAmount: numAmount,
     customerName,
     customerEmail,
     note: note || `Payment #${orderId}`,
@@ -421,6 +423,7 @@ app.post('/api/v1/checkout/create', async (req, res) => {
   const order = store.createOrder({
     merchantId: merchant.id,
     amount: finalAmount,
+    baseAmount: numAmount,
     customerName,
     customerEmail,
     note: note || `Order #${orderId}`,
@@ -474,12 +477,15 @@ app.get('/api/v1/checkout/:orderId', async (req, res) => {
       amount: order.amount,
       customerName: order.customerName,
       note: order.note,
+      baseAmount: order.baseAmount || order.amount,
       status: order.status,
       dynamicUpiUrl: order.dynamicUpiUrl,
       dynamicQrDataUrl: order.dynamicQrDataUrl,
       verifiedAt: order.verifiedAt,
-      paymentDetails: order.paymentDetails
+      paymentDetails: order.paymentDetails,
+      pg: order.pg ? { state: order.pg.state, attempt: order.pg.attempt } : null
     },
+    pgEnabled: phonepePg.isEnabled(),
     merchant: {
       businessName: merchant ? merchant.businessName : 'Merchant Payee',
       upiId: merchant ? merchant.upiId : '',
@@ -500,6 +506,14 @@ app.get('/api/v1/checkout/status/:orderId', async (req, res) => {
       verified: true,
       order
     });
+  }
+
+  // PhonePe PG attempt in progress: re-check it with PhonePe (throttled)
+  if (order.pg && order.pg.merchantOrderId) {
+    await settlePgOrder(order);
+    if (store.getOrder(orderId).status === 'PAID') {
+      return res.json({ success: true, verified: true, order: store.getOrder(orderId) });
+    }
   }
 
   // Force quick check via watcher
@@ -616,6 +630,170 @@ app.post('/api/v1/checkout/verify-utr', async (req, res) => {
   return res.status(result.code).json(result.body);
 });
 
+
+// ==============================================================
+// PHONEPE PAYMENT GATEWAY (optional, needs PHONEPE_CLIENT_ID / SECRET)
+// Customer pays on PhonePe's hosted page; we confirm with PhonePe's
+// order-status API. The webhook only triggers that re-check.
+// ==============================================================
+const pgInflight = new Set();
+const pgLastCheck = new Map();
+
+function publicBaseUrl(req) {
+  const fixed = process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL;
+  if (fixed) return String(fixed).replace(/\/+$/, '');
+  const proto = (req.headers['x-forwarded-proto'] || 'https').toString().split(',')[0];
+  return `${proto}://${req.headers.host}`;
+}
+
+function orderIdFromPg(merchantOrderId) {
+  return String(merchantOrderId || '').replace(/-P\d+$/, '');
+}
+
+async function settlePgOrder(order, { force = false } = {}) {
+  if (!order || !order.pg || !order.pg.merchantOrderId || !phonepePg.isEnabled()) return order;
+  const id = order.orderId;
+  if (pgInflight.has(id)) return store.getOrder(id);
+  if (!force && Date.now() - (pgLastCheck.get(id) || 0) < 4000) return store.getOrder(id);
+  pgInflight.add(id);
+  pgLastCheck.set(id, Date.now());
+  try {
+    const st = await phonepePg.getOrderStatus(order.pg.merchantOrderId);
+    const current = store.getOrder(id);
+    if (!current) return order;
+    store.updateOrder(id, { pg: { ...current.pg, state: st.state, checkedAt: new Date().toISOString() } });
+
+    if (st.state !== 'COMPLETED') return store.getOrder(id);
+
+    if (st.amountPaise !== current.pg.amountPaise) {
+      console.error(`[PG] ✗ Amount mismatch for ${id}: PhonePe says ${st.amountPaise} paise, expected ${current.pg.amountPaise}. Not marking paid.`);
+      return store.getOrder(id);
+    }
+
+    if (current.status === 'PAID') {
+      const src = current.paymentDetails && current.paymentDetails.source;
+      if (src !== 'PHONEPE_PG' && !current.pg.duplicatePaid) {
+        console.error(`[PG] ⚠ Order ${id} was already PAID by another method and PhonePe PG also completed (txn ${st.transactionId}). Refund one of them.`);
+        store.updateOrder(id, { pg: { ...store.getOrder(id).pg, duplicatePaid: true } });
+      }
+      return store.getOrder(id);
+    }
+
+    const merchant = store.getMerchantById(current.merchantId);
+    const watcher = merchant && watcherManager.getOrCreate(merchant);
+    if (!watcher) return store.getOrder(id);
+
+    const paidAmount = current.pg.amountPaise / 100;
+    store.updateOrder(id, { amount: paidAmount });
+    const payment = {
+      amount: paidAmount,
+      utr: st.utr || '',
+      txnId: st.transactionId || st.phonepeOrderId || '',
+      sender: 'PhonePe PG',
+      senderName: current.customerName && current.customerName !== 'Customer' ? current.customerName : '',
+      source: 'PHONEPE_PG',
+      paymentMode: st.paymentMode || '',
+      timestamp: new Date(),
+      date: new Date()
+    };
+    await watcher.executeOrderMatch(store.getOrder(id), payment, 'PHONEPE_PG');
+    return store.getOrder(id);
+  } catch (e) {
+    console.error(`[PG] Status check failed for ${id}: ${e.message}`);
+    return store.getOrder(id) || order;
+  } finally {
+    pgInflight.delete(id);
+  }
+}
+
+// Customer chose "Pay with PhonePe" on the paywall
+app.post('/api/v1/pg/start', async (req, res) => {
+  try {
+    if (!phonepePg.isEnabled()) return res.status(400).json({ error: 'Online payment is not available right now.' });
+    const orderId = String((req.body && req.body.orderId) || '');
+    const order = store.getOrder(orderId);
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    if (order.status === 'PAID') return res.json({ success: true, paid: true });
+
+    // Finish any earlier attempt first (it may already be paid)
+    if (order.pg && order.pg.merchantOrderId) {
+      const settled = await settlePgOrder(order, { force: true });
+      if (settled.status === 'PAID') return res.json({ success: true, paid: true });
+      const pg = settled.pg;
+      if (pg && pg.state === 'PENDING' && pg.redirectUrl && pg.expireAtMs > Date.now() + 60000) {
+        return res.json({ success: true, redirectUrl: pg.redirectUrl });   // reuse the open page
+      }
+    }
+
+    const attempt = ((order.pg && order.pg.attempt) || 0) + 1;
+    if (attempt > 5) return res.status(429).json({ error: 'Too many attempts. Please scan the QR or call 70694 92135.' });
+
+    const amountPaise = Math.round((order.baseAmount || order.amount) * 100);
+    if (!(amountPaise >= 100)) return res.status(400).json({ error: 'Online payment needs an amount of ₹1 or more.' });
+
+    const merchantOrderId = `${order.orderId}-P${attempt}`;
+    const created = await phonepePg.createPayment({
+      merchantOrderId,
+      amountPaise,
+      redirectUrl: `${publicBaseUrl(req)}/pay/${order.orderId}?pg=return`,
+      expireAfter: 1200,
+      message: order.note || `Payment ${order.orderId}`,
+      udf1: order.orderId
+    });
+    store.updateOrder(order.orderId, {
+      pg: {
+        merchantOrderId,
+        phonepeOrderId: created.phonepeOrderId,
+        redirectUrl: created.redirectUrl,
+        state: 'PENDING',
+        amountPaise,
+        attempt,
+        expireAtMs: created.expireAtMs,
+        checkedAt: new Date().toISOString()
+      }
+    });
+    console.log(`[PG] Started ${merchantOrderId} ₹${amountPaise / 100} (${phonepePg.describe().env})`);
+    return res.json({ success: true, redirectUrl: created.redirectUrl });
+  } catch (e) {
+    console.error('[PG] start failed:', e.message);
+    return res.status(502).json({ error: 'Could not open PhonePe right now. Please try again or scan the QR.' });
+  }
+});
+
+// PhonePe server-to-server callback (set in PhonePe Business dashboard > Developer Settings > Webhook)
+app.post('/api/v1/phonepe-webhook', async (req, res) => {
+  const d = phonepePg.describe();
+  if (!d.enabled || !d.webhookConfigured) {
+    return res.status(503).json({ error: 'Webhook not configured' });
+  }
+  if (!phonepePg.webhookAuthValid(req.headers.authorization)) {
+    console.warn('[PG] Webhook rejected: bad Authorization header');
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  const event = req.body && req.body.event;
+  const payload = (req.body && req.body.payload) || {};
+  res.json({ success: true });            // answer fast; PhonePe waits only a few seconds
+  if (event !== 'checkout.order.completed' && event !== 'checkout.order.failed') return;
+  const order = store.getOrder(orderIdFromPg(payload.merchantOrderId));
+  if (!order || !order.pg || order.pg.merchantOrderId !== payload.merchantOrderId) {
+    console.warn(`[PG] Webhook for unknown order ${payload.merchantOrderId}`);
+    return;
+  }
+  console.log(`[PG] Webhook ${event} for ${payload.merchantOrderId}`);
+  await settlePgOrder(order, { force: true });   // never trust the body: re-check with PhonePe
+});
+
+// Reconciliation: re-check open PhonePe attempts (covers missed webhooks)
+setInterval(() => {
+  if (!phonepePg.isEnabled()) return;
+  const now = Date.now();
+  Object.values(store.data.orders).forEach(o => {
+    if (!o.pg || !o.pg.merchantOrderId || o.status === 'PAID') return;
+    if (o.pg.state === 'FAILED') return;
+    if (now - new Date(o.createdAt).getTime() > 3 * 3600 * 1000) return;
+    settlePgOrder(o).catch(() => {});
+  });
+}, 30000).unref();
 
 // ==============================================================
 // SMS WEBHOOK (Bank of Baroda / Jio Payments Bank credit SMS)
@@ -966,6 +1144,7 @@ app.listen(PORT, () => {
   console.log(`====================================================`);
   console.log(`🚀 SidPay Platform running at: http://localhost:${PORT}`);
   console.log(`💼 Active Merchant: ${defaultMerchant ? defaultMerchant.businessName : 'N/A'}`);
+  { const pgd = phonepePg.describe(); console.log(`💳 PhonePe PG: ${pgd.enabled ? 'ON (' + pgd.env + (pgd.webhookConfigured ? ', webhook set' : ', no webhook') + ')' : 'off'}`); }
   console.log(`📧 Monitoring Email: ${defaultMerchant ? defaultMerchant.gmailUser : 'N/A'}`);
   console.log(`====================================================`);
 });

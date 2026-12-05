@@ -209,6 +209,7 @@ class Store {
       orderId,
       merchantId: data.merchantId,
       amount: parseFloat(data.amount),
+      baseAmount: data.baseAmount ? parseFloat(data.baseAmount) : parseFloat(data.amount),
       customerName: data.customerName || 'Customer',
       customerEmail: data.customerEmail || '',
       note: data.note || `Payment #${orderId}`,

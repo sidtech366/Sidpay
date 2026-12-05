@@ -79,6 +79,8 @@ document.addEventListener('DOMContentLoaded', () => {
       orderData = data;
       renderOrder();
       applyClaimState(data.order);
+      setupPg(data);
+      applyPgState(data.order);
 
       if (data.order.status === 'PAID') {
         triggerSuccess(data.order.paymentDetails || {}, data.order);
@@ -117,6 +119,58 @@ document.addEventListener('DOMContentLoaded', () => {
       return true;
     }
     return false;
+  }
+
+  // Optional "Pay with PhonePe" (PhonePe PG). Shown only when the server has it switched on.
+  function setupPg(data) {
+    const block = document.getElementById('pgBlock');
+    const btn = document.getElementById('pgPayBtn');
+    if (!block || !btn || !data.pgEnabled || data.order.status === 'PAID') return;
+    const base = Number(data.order.baseAmount || data.order.amount);
+    const qrAmount = Number(data.order.amount);
+    btn.textContent = `Pay ${inr(base)} with PhonePe`;
+    block.classList.remove('hidden');
+    if (Math.abs(base - qrAmount) > 0.001) {
+      document.getElementById('pgSub').textContent = `You pay ${inr(base)} on PhonePe's secure page: cards, net banking or any UPI app.`;
+      document.getElementById('exactAmountNote').textContent = `Scanning the QR instead? Pay exactly ${inr(qrAmount)}, including paise, so it is confirmed automatically.`;
+    }
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      btn.textContent = 'Opening PhonePe…';
+      try {
+        const res = await fetch('/api/v1/pg/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId })
+        });
+        const out = await res.json();
+        if (out.paid) { await checkStatusNow(false); return; }
+        if (out.redirectUrl) { window.location.href = out.redirectUrl; return; }
+        showToast(out.error || 'Could not open PhonePe. Please try again.');
+      } catch (e) {
+        showToast('Could not reach the server. Check your internet.');
+      }
+      btn.disabled = false;
+      btn.textContent = `Pay ${inr(base)} with PhonePe`;
+    });
+  }
+
+  // After coming back from PhonePe, or if the PhonePe attempt failed
+  function applyPgState(order) {
+    if (!order || !order.pg || order.status === 'PAID') return;
+    const statusEl = document.querySelector('.status');
+    if (statusEl.matches('.review, .rejected')) return;
+    const desc = document.getElementById('radarDesc');
+    const returning = new URLSearchParams(window.location.search).get('pg') === 'return';
+    if (order.pg.state === 'FAILED') {
+      radarTitle.textContent = 'The PhonePe payment did not go through';
+      desc.textContent = 'If money was deducted, your bank returns it. You can try again or scan the QR.';
+      const btn = document.getElementById('pgPayBtn');
+      if (btn) btn.disabled = false;
+    } else if (returning) {
+      radarTitle.textContent = 'Confirming your payment with PhonePe';
+      desc.textContent = 'This page updates by itself in a few seconds. Keep it open.';
+    }
   }
 
   function showInvalid(title, text) {
@@ -394,7 +448,7 @@ document.addEventListener('DOMContentLoaded', () => {
         triggerSuccess(data.order.paymentDetails || {}, data.order);
         if (isManual) showToast('Payment confirmed');
       } else {
-        if (data.order) applyClaimState(data.order);
+        if (data.order) { applyClaimState(data.order); applyPgState(data.order); }
         if (isManual) showToast('Not confirmed yet. Bank confirmation can take a minute.');
       }
     } catch (e) {
@@ -447,6 +501,10 @@ document.addEventListener('DOMContentLoaded', () => {
     document.title = `Paid ${inr(amt)} to ${receiptPayee.textContent}`;
 
     successCard.classList.add('show');
+    if (payment && payment.source === 'PHONEPE_PG') {
+      const foot = document.querySelector('.receipt-foot');
+      if (foot) foot.innerHTML = 'Paid online through PhonePe. Keep this receipt for your records.<br>SidTech 366, <span class="nowrap">70694 92135</span>, sidtech366@gmail.com';
+    }
     const purposeEl = document.getElementById('receiptPurpose');
     if (purposeEl) purposeEl.textContent = order.note || '';
   }

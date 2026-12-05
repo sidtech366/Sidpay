@@ -322,6 +322,17 @@ The app forwards PhonePe Business "received" notifications, retries when offline
 
 ---
 
+## 💳 PhonePe Payment Gateway (optional)
+
+When PhonePe approves your PG account, SidPay can show a **Pay with PhonePe** button above the QR. The customer pays on PhonePe's hosted page (cards, net banking, any UPI app) and SidPay confirms it with PhonePe's order-status API, so no phone or notification app is needed for those payments. The QR flow keeps working next to it.
+
+1. In PhonePe Business > Developer Settings, copy the **Client ID**, **Client Secret** and **Client Version**.
+2. Add them in Render > Environment: `PHONEPE_CLIENT_ID`, `PHONEPE_CLIENT_SECRET`, `PHONEPE_CLIENT_VERSION`. Keep `PHONEPE_ENV=sandbox` while testing and use `production` only for real money.
+3. Create a webhook in the same dashboard: URL `https://<your-server>/api/v1/phonepe-webhook`, type **SHA**, and choose a username and password. Put the same two values in `PHONEPE_WEBHOOK_USER` and `PHONEPE_WEBHOOK_PASS`. Select the `checkout.order.completed` and `checkout.order.failed` events.
+4. Redeploy. The Render log shows `PhonePe PG: ON (sandbox)`.
+
+How it stays safe: an order is marked paid only when PhonePe's own status API says `COMPLETED` for the right amount. The webhook never marks anything by itself, it only triggers that check. A background check every 30 seconds covers missed webhooks. PhonePe charges the base amount (no paise offset), and the receipt shows the amount actually paid.
+
 ## 🔔 PhonePe Business notification verification (recommended for merchant QR)
 
 With a PhonePe Business QR, bank credit SMS can be late or combined (settlement). The PhonePe Business app shows an instant notification instead:
