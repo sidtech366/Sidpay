@@ -886,7 +886,7 @@ async function handleNotifyWebhook(req, res) {
   if (!payment) {
     const odd = [...String(title) + String(text)].filter(ch => ch.charCodeAt(0) > 126).map(ch => 'U+' + ch.charCodeAt(0).toString(16).toUpperCase());
     console.log(`[NOTIFY] Ignored: not a "received" payment notification. Full text: ${String(text).slice(0, 200)}${odd.length ? ' | special chars: ' + [...new Set(odd)].join(' ') : ''}`);
-    return res.json({ success: true, ignored: true, reason: 'Not a received-payment notification' });
+    return res.json({ success: true, ignored: true, reason: 'Not a received-payment notification', snippet: String(text).slice(0, 120) });
   }
 
   const merchant = store.getMerchantById(q.merchantId || 'merch_default');

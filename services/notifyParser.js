@@ -10,6 +10,8 @@
  * /api/v1/notify-webhook.
  */
 
+const crypto = require('crypto');
+
 function getAllowedApps() {
   return (process.env.NOTIFY_ALLOWED_APPS || 'PhonePe Business,com.phonepe.app.business')
     .split(',')
@@ -41,16 +43,26 @@ function parsePhonePeNotification(title, text, receivedAt) {
   if (!/\breceived\b/i.test(combined)) return null;
   if (/\b(sent|paid to|debited|refund|reversed|settle|cashback|reward)\b/i.test(combined)) return null;
 
-  const m = combined.match(/received\s+(?:Rs\.?|₹|INR)\s*([\d,]+(?:\.\d{1,2})?)\s+from\s+(.+?)\s+(?:via|on|using)\s+PhonePe/i);
+  // Amount: "Received Rs 2", "You've received ₹1.03", "received INR 500"
+  const m = combined.match(/received\s*(?:Rs\.?|₹|INR)\s*([\d,]+(?:\.\d{1,2})?)/i);
   if (!m) return null;
-
   const amount = parseFloat(m[1].replace(/,/g, ''));
   if (!(amount > 0)) return null;
 
-  // PhonePe transaction id, e.g. T2611231748352273180695
+  // Sender: "from Vikas Mishra via PhonePe" (optional; PhonePe sometimes omits it)
+  const fromMatch = combined.match(/\bfrom\s+(.+?)(?=\s+(?:via|on|using|for)\b|[.!]|$)/i);
+  const senderName = fromMatch ? fromMatch[1].trim().slice(0, 60) : 'PhonePe customer';
+
+  // PhonePe transaction id, e.g. T2611231748352273180695 (optional)
   const txnMatch = combined.match(/\btxn\s*(?:id)?\s*[:#]?\s*([A-Z0-9]{10,40})/i);
-  if (!txnMatch) return null; // needed to avoid counting the same payment twice
-  const txnId = txnMatch[1].toUpperCase();
+  let txnId;
+  if (txnMatch) {
+    txnId = txnMatch[1].toUpperCase();
+  } else {
+    // No txn id in the text: build a stable id from the exact text so the same
+    // notification (MacroDroid + app both sending it) is still counted only once.
+    txnId = 'NT' + crypto.createHash('sha1').update(`${amount}|${senderName}|${combined}`).digest('hex').slice(0, 16).toUpperCase();
+  }
 
   let date = new Date();
   if (receivedAt) {
@@ -62,7 +74,7 @@ function parsePhonePeNotification(title, text, receivedAt) {
   return {
     uid: `PPB_${txnId}`,
     amount,
-    senderName: m[2].trim().slice(0, 60),
+    senderName,
     utr: txnId,
     txnId,
     date,
