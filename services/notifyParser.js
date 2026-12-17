@@ -28,7 +28,8 @@ function isTrustedApp(app) {
 // Android notifications often contain invisible characters (zero-width
 // spaces, direction marks around names). Remove them before matching.
 function cleanText(t) {
-  return String(t || '')
+  // NFKC turns styled digits (e.g. bold 𝟏𝟎𝟑 that PhonePe sometimes sends) into plain 1 0 3
+  return String(t || '').normalize('NFKC')
     .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u00AD]/g, '')
     .replace(/[\s\u00A0\u2000-\u200A\u202F\u205F\u3000]+/g, ' ')
     .replace(/[\u2018\u2019]/g, "'")
