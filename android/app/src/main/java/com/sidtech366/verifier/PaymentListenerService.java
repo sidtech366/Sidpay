@@ -22,6 +22,7 @@ public class PaymentListenerService extends NotificationListenerService {
     public void onListenerConnected() {
         super.onListenerConnected();
         Store.log(this, "Listening for PhonePe Business payments");
+        KeepAliveService.start(this);
         Sender.startSchedule(this);
         Sender.flush(this);
     }
